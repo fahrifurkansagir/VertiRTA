@@ -7,7 +7,8 @@ pub const HEADER_BYTES: usize = 10;
 pub const CHECKSUM_BYTES: usize = 2;
 pub const SIGNATURE_BYTES: usize = 13;
 pub const MAX_PAYLOAD_BYTES: usize = 255;
-pub const MAX_FRAME_BYTES: usize = HEADER_BYTES + MAX_PAYLOAD_BYTES + CHECKSUM_BYTES + SIGNATURE_BYTES;
+pub const MAX_FRAME_BYTES: usize =
+    HEADER_BYTES + MAX_PAYLOAD_BYTES + CHECKSUM_BYTES + SIGNATURE_BYTES;
 
 pub const INCOMPAT_FLAG_SIGNED: u8 = 0x01;
 
@@ -219,7 +220,11 @@ impl StatusText {
     }
 
     pub fn text_str(&self) -> &str {
-        let n = self.text.iter().position(|&b| b == 0).unwrap_or(self.text.len());
+        let n = self
+            .text
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.text.len());
         std::str::from_utf8(&self.text[..n]).unwrap_or("")
     }
 }

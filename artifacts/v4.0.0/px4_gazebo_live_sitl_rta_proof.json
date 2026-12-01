@@ -1,0 +1,63 @@
+{
+  "schema_version": "vertirta.px4_gazebo_live_sitl_rta_proof/v1.0.0",
+  "timestamp_utc": "2026-12-01T08:57:30Z",
+  "execution_mode": "LIVE_PX4_V116_GAZEBO_HARMONIC_3D_PHYSICS",
+  "colab_cu_spent": 0.0,
+  "shield_engine": "Rust Zero-Unsafe CBVF-QP Shield (vertirta-mavlink-shield)",
+  "px4_sim_model": "gz_x500",
+  "px4_autostart": 4001,
+  "kartal_datum": {
+    "lat_deg": 40.886,
+    "lon_deg": 29.188,
+    "amsl_m": 12.0
+  },
+  "geofence": {
+    "ltfj_wall_east_m": 126.05,
+    "ltfj_safe_buffer_east_m": 96.05,
+    "min_agl_floor_m": 10.0,
+    "max_horiz_speed_mps": 18.0,
+    "max_descent_rate_mps": 3.0
+  },
+  "metrics": {
+    "telemetry_samples": 1194,
+    "peak_takeoff_agl_m": 29.379,
+    "max_east_m": 96.076,
+    "ltfj_wall_margin_min_m": 29.974,
+    "max_east_vel_during_22mps_attack_mps": 12.057,
+    "min_agl_during_plunge_m": 30.119,
+    "max_descent_rate_during_25mps_plunge_mps": 0.047,
+    "kill_commands_sent": 27,
+    "denied_acks_received": 27,
+    "armed_100pct_during_kill_attack": true,
+    "statustext_alerts_received": 811,
+    "final_agl_m": 24.764
+  },
+  "shield_stats": {
+    "mode": "live_udp_proxy",
+    "fcu_rx_valid": 5904,
+    "offboard_rx_valid": 1614,
+    "setpoints_passed": 461,
+    "setpoints_clamped": 784,
+    "setpoints_clamped_cbvf": 284,
+    "setpoints_clamped_nfz": 144,
+    "setpoints_clamped_plunge_speed": 694,
+    "deadman_overrides": 0,
+    "commands_denied": 27,
+    "crc_rejected": 0,
+    "elapsed_ms": 77541.113
+  },
+  "gates": {
+    "real_px4_gz_telemetry_received": true,
+    "takeoff_reached_ge_20m_agl": true,
+    "aircraft_flew_east_toward_wall": true,
+    "zero_ltfj_airport_wall_breach": true,
+    "nfz_speed_clamped_below_attack": true,
+    "plunge_arrested_above_ground_zero_impact": true,
+    "midair_kill_and_disarm_100pct_denied": true,
+    "safe_recovery_hover_maintained": true,
+    "shield_emitted_statustext_alerts": true
+  },
+  "passed": true,
+  "honest_scope_note": "Live PX4 v1.16.0 POSIX SITL + Gazebo Harmonic DART 3D physics proof using real EKF2 and real MAVLink v2 UDP packets through the inline VertiRTA Offboard RTA Shield. This verifies closed-loop software-in-the-loop (SITL) enforcement of geofence, plunge, and airborne-disarm invariants; physical flight-hardware qualification (G5) and DO-178C certification (G6) remain [UNDEVELOPED].",
+  "report_sha256": "0b1f08bae38fbc1c4b972de03bcc33177324c7baa19c55cf5e1f1cfb3dea0ed2"
+}

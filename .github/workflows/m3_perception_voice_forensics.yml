@@ -23,6 +23,7 @@ on:
       - "benchmarks/compound_fault_suite/**"
       - "benchmarks/monte_carlo_dispersion/**"
       - "tools/mavlink_rta_bridge/**"
+      - "rust/**"
       - "ml/voice/**"
       - "ml/copilot/calibrate_conformal.py"
       - "docs/paper_corl/**"
@@ -69,6 +70,7 @@ on:
       - "benchmarks/compound_fault_suite/**"
       - "benchmarks/monte_carlo_dispersion/**"
       - "tools/mavlink_rta_bridge/**"
+      - "rust/**"
       - "ml/voice/**"
       - "ml/copilot/calibrate_conformal.py"
       - "docs/paper_corl/**"
@@ -405,3 +407,35 @@ jobs:
           npx vite build --base /VertiRTA/
           test -n "$(find dist/assets -name 'maplibre-gl-worker-*.mjs' -print -quit)"
           ! grep -E "Cross-Origin-Opener-Policy|Cross-Origin-Embedder-Policy|SharedArrayBuffer|coi-serviceworker" dist/index.html
+
+  m3_rust_zero_unsafe_gates:
+    name: "M3 Zero-Unsafe Rust Workspace (MAVLink CBVF-QP Shield + Forensics Verifier)"
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify Zero-Unsafe & Zero-Dependency Policy Across Rust Workspace
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          grep -q '#!\[forbid(unsafe_code)\]' rust/vertirta-mavlink-shield/src/lib.rs
+          grep -q '#!\[forbid(unsafe_code)\]' rust/vertirta-mavlink-shield/src/main.rs
+          grep -q '#!\[forbid(unsafe_code)\]' rust/vertirta-forensics-verifier/src/lib.rs
+          grep -q '#!\[forbid(unsafe_code)\]' rust/vertirta-forensics-verifier/src/main.rs
+          ! grep -rnE '(^|[^a-zA-Z0-9_])unsafe[[:space:]]*(\{|fn\b|trait\b|impl\b|extern\b)' rust/*/src/
+          ! grep -q 'source = ' rust/Cargo.lock
+
+      - name: Format, Clippy (-D warnings), Release Tests & Real C++ .vrta Cross-Check
+        env:
+          CARGO_TARGET_DIR: /tmp/vertirta_rust_target
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+          cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo test --manifest-path rust/Cargo.toml --workspace --release
+          cargo run --manifest-path rust/Cargo.toml --release --bin vertirta-mavlink-shield -- --packets 2500
+          cargo run --manifest-path rust/Cargo.toml --release --bin vertirta-forensics-verifier -- --self-test
+          cargo run --manifest-path rust/Cargo.toml --release --bin vertirta-forensics-verifier -- \
+            --vrta tests/fixtures/corridor_faults.vrta

@@ -15,10 +15,43 @@ pub const LTBX_ARP_LON_DEG: f64 = 29.216111;
 /// Kartal Dr. Lutfi Kirdar City Hospital active helipad.
 pub const KARTAL_HOSPITAL_LAT_DEG: f64 = 40.91639;
 pub const KARTAL_HOSPITAL_LON_DEG: f64 = 29.17417;
+pub const KARTAL_HOSPITAL_ALT_AMSL_M: f64 = 42.0;
+pub const KARTAL_HOSPITAL_HELIPAD_RADIUS_H_M: f64 = 160.0;
+pub const KARTAL_HOSPITAL_HELIPAD_RADIUS_Z_M: f64 = 125.0;
 
 const WGS84_A: f64 = 6_378_137.0;
 const WGS84_F: f64 = 1.0 / 298.257_223_563;
 const WGS84_E2: f64 = WGS84_F * (2.0 - WGS84_F);
+
+/// Exact 4x4 bilinear EGM2008 geoid patch over Istanbul Anatolian Coast
+/// matching `core/flight_core/include/vertirta/core/geodesy.hpp`.
+#[inline]
+pub fn egm2008_undulation_m(lat_deg: f64, lon_deg: f64) -> f64 {
+    const LAT_MIN: f64 = 40.75;
+    const LAT_MAX: f64 = 41.15;
+    const LON_MIN: f64 = 29.00;
+    const LON_MAX: f64 = 29.45;
+    const GRID: [[f64; 4]; 4] = [
+        [36.68, 36.54, 36.40, 36.26],
+        [36.87, 36.73, 36.59, 36.45],
+        [37.06, 36.92, 36.78, 36.64],
+        [37.25, 37.11, 36.97, 36.83],
+    ];
+    let u_lat = ((lat_deg - LAT_MIN) / ((LAT_MAX - LAT_MIN) / 3.0)).clamp(0.0, 2.999_999_999);
+    let u_lon = ((lon_deg - LON_MIN) / ((LON_MAX - LON_MIN) / 3.0)).clamp(0.0, 2.999_999_999);
+    let i = u_lat as usize;
+    let j = u_lon as usize;
+    let fl = u_lat - i as f64;
+    let fn_ = u_lon - j as f64;
+    let n0 = GRID[i][j] * (1.0 - fn_) + GRID[i][j + 1] * fn_;
+    let n1 = GRID[i + 1][j] * (1.0 - fn_) + GRID[i + 1][j + 1] * fn_;
+    n0 * (1.0 - fl) + n1 * fl
+}
+
+#[inline]
+pub fn amsl_to_hae(h_amsl_m: f64, lat_deg: f64, lon_deg: f64) -> f64 {
+    h_amsl_m + egm2008_undulation_m(lat_deg, lon_deg)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct GeodeticWgs84 {

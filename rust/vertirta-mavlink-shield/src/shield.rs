@@ -3,6 +3,9 @@
 //! Enforces Istanbul LTFJ/LTBX/Hospital hard geofences, plunge/overspeed/altitude envelopes,
 //! `LOCAL_NED` + `FORCE_SET` guards, airborne disarm/termination denial, and 500 ms deadman hover.
 
+use crate::cbvf_qp::{
+    CapabilityEnvelope, CbvfSafetyFilter, HazardPoint, SafetyFilterOutput, K_GRAVITY,
+};
 use crate::codec::{
     decode_frame, encode_message, CommandAck, CommandLong, DecodeError, MavMessage,
     SetPositionTargetLocalNed, StatusText, MAV_CMD_COMPONENT_ARM_DISARM,
@@ -10,13 +13,14 @@ use crate::codec::{
     MAV_RESULT_DENIED, MAV_SEVERITY_CRITICAL, MAV_SEVERITY_WARNING, TYPE_MASK_FORCE,
     TYPE_MASK_IGNORE_AFX, TYPE_MASK_IGNORE_AFY, TYPE_MASK_IGNORE_AFZ, TYPE_MASK_IGNORE_VX,
     TYPE_MASK_IGNORE_VY, TYPE_MASK_IGNORE_VZ, TYPE_MASK_IGNORE_X, TYPE_MASK_IGNORE_Y,
-    TYPE_MASK_IGNORE_Z, TYPE_MASK_VELOCITY_ONLY,
+    TYPE_MASK_IGNORE_YAW_RATE, TYPE_MASK_IGNORE_Z, TYPE_MASK_VELOCITY_ONLY,
 };
 use crate::finite::{FiniteF64, Vec3Ned};
 use crate::geodesy::{
-    geodetic_to_kartal_ned, kartal_ned_to_geodetic, GeodeticWgs84, KARTAL_DATUM_HAE_M,
-    KARTAL_DATUM_LAT_DEG, KARTAL_HOSPITAL_LAT_DEG, KARTAL_HOSPITAL_LON_DEG, LTBX_ARP_LAT_DEG,
-    LTBX_ARP_LON_DEG,
+    amsl_to_hae, geodetic_to_kartal_ned, kartal_ned_to_geodetic, GeodeticWgs84, KARTAL_DATUM_HAE_M,
+    KARTAL_DATUM_LAT_DEG, KARTAL_HOSPITAL_ALT_AMSL_M, KARTAL_HOSPITAL_HELIPAD_RADIUS_H_M,
+    KARTAL_HOSPITAL_HELIPAD_RADIUS_Z_M, KARTAL_HOSPITAL_LAT_DEG, KARTAL_HOSPITAL_LON_DEG,
+    LTBX_ARP_LAT_DEG, LTBX_ARP_LON_DEG,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -36,6 +40,7 @@ pub struct ShieldConfig {
     pub hospital_nfz_radius_m: f64,
     pub hospital_nfz_ceiling_agl_m: f64,
     pub lookahead_dt_s: f64,
+    pub vel_kp_s: f64,
 }
 
 impl Default for ShieldConfig {
@@ -56,6 +61,7 @@ impl Default for ShieldConfig {
             hospital_nfz_radius_m: 165.0,
             hospital_nfz_ceiling_agl_m: 167.0,
             lookahead_dt_s: 0.50,
+            vel_kp_s: 2.0,
         }
     }
 }
@@ -73,6 +79,7 @@ pub struct VehicleTelemetryState {
     pub vel_ned: Vec3Ned,
     pub voltage_battery_mv: u16,
     pub battery_remaining_pct: i8,
+    pub envelope: CapabilityEnvelope,
 }
 
 impl Default for VehicleTelemetryState {
@@ -89,6 +96,7 @@ impl Default for VehicleTelemetryState {
             vel_ned: Vec3Ned::ZERO,
             voltage_battery_mv: 40_320,
             battery_remaining_pct: 80,
+            envelope: CapabilityEnvelope::default(),
         }
     }
 }
@@ -102,6 +110,7 @@ pub struct ShieldStats {
     pub malformed_rejected: u64,
     pub setpoints_passed: u64,
     pub setpoints_clamped: u64,
+    pub setpoints_clamped_cbvf: u64,
     pub setpoints_clamped_nfz: u64,
     pub setpoints_clamped_plunge_speed: u64,
     pub deadman_overrides: u64,
@@ -125,12 +134,15 @@ pub struct ShieldStepOutput {
     pub action: ShieldAction,
     pub to_fcu: Vec<Vec<u8>>,
     pub to_offboard: Vec<Vec<u8>>,
+    pub last_cbvf: SafetyFilterOutput,
+    pub cbvf_evaluated: bool,
 }
 
 pub struct OffboardRtaShield {
     cfg: ShieldConfig,
     state: VehicleTelemetryState,
     stats: ShieldStats,
+    cbvf_filter: CbvfSafetyFilter,
     ltbx_arp_ned: Vec3Ned,
     hospital_ned: Vec3Ned,
     ltfj_wall_east_m: f64,
@@ -145,10 +157,15 @@ impl OffboardRtaShield {
             h_hae_m: KARTAL_DATUM_HAE_M,
         })
         .expect("LTBX ARP finite");
+        let hosp_hae = amsl_to_hae(
+            KARTAL_HOSPITAL_ALT_AMSL_M,
+            KARTAL_HOSPITAL_LAT_DEG,
+            KARTAL_HOSPITAL_LON_DEG,
+        );
         let hospital_ned = geodetic_to_kartal_ned(GeodeticWgs84 {
             lat_deg: KARTAL_HOSPITAL_LAT_DEG,
             lon_deg: KARTAL_HOSPITAL_LON_DEG,
-            h_hae_m: KARTAL_DATUM_HAE_M,
+            h_hae_m: hosp_hae,
         })
         .expect("Hospital finite");
         let ltfj_wall_east_m = geodetic_to_kartal_ned(GeodeticWgs84 {
@@ -164,11 +181,79 @@ impl OffboardRtaShield {
             cfg,
             state: VehicleTelemetryState::default(),
             stats: ShieldStats::default(),
+            cbvf_filter: CbvfSafetyFilter::new(),
             ltbx_arp_ned,
             hospital_ned,
             ltfj_wall_east_m,
             tx_seq: 0,
         }
+    }
+
+    fn build_active_hazards(&self) -> [HazardPoint; 4] {
+        // 0: LTFJ CTR western wall nearest point at aircraft latitude/altitude
+        let ac_geo = kartal_ned_to_geodetic(self.state.pos_ned);
+        let wall_ned = geodetic_to_kartal_ned(GeodeticWgs84 {
+            lat_deg: ac_geo.lat_deg,
+            lon_deg: self.cfg.ltfj_max_lon_deg,
+            h_hae_m: ac_geo.h_hae_m,
+        })
+        .unwrap_or(self.state.pos_ned);
+        let ltfj_hz = HazardPoint {
+            pos_ned: [wall_ned.n.get(), wall_ned.e.get(), wall_ned.d.get()],
+            radius_h_m: 25.0,
+            radius_z_m: 200.0,
+            gamma: 1.5,
+            kind: 3,
+            ..Default::default()
+        };
+
+        // 1: Kartal Dr. Lutfi Kirdar Hospital active helipad hard cylinder
+        let hosp_hz = HazardPoint {
+            pos_ned: [
+                self.hospital_ned.n.get(),
+                self.hospital_ned.e.get(),
+                self.hospital_ned.d.get(),
+            ],
+            radius_h_m: KARTAL_HOSPITAL_HELIPAD_RADIUS_H_M,
+            radius_z_m: KARTAL_HOSPITAL_HELIPAD_RADIUS_Z_M,
+            gamma: 1.4,
+            kind: 3,
+            ..Default::default()
+        };
+
+        // 2: LTBX CTR boundary point nearest to ownship
+        let dn = self.state.pos_ned.n.get() - self.ltbx_arp_ned.n.get();
+        let de = self.state.pos_ned.e.get() - self.ltbx_arp_ned.e.get();
+        let r = dn.hypot(de);
+        let (ux, uy) = if r > 1e-6 {
+            (dn / r, de / r)
+        } else {
+            (-1.0, 0.0)
+        };
+        let ltbx_hz = HazardPoint {
+            pos_ned: [
+                self.ltbx_arp_ned.n.get() + ux * self.cfg.ltbx_ctr_radius_m,
+                self.ltbx_arp_ned.e.get() + uy * self.cfg.ltbx_ctr_radius_m,
+                self.state.pos_ned.d.get(),
+            ],
+            radius_h_m: 25.0,
+            radius_z_m: 250.0,
+            gamma: 1.5,
+            kind: 3,
+            ..Default::default()
+        };
+
+        // 3: Terrain floor directly beneath ownship
+        let terrain_hz = HazardPoint {
+            pos_ned: [self.state.pos_ned.n.get(), self.state.pos_ned.e.get(), 0.0],
+            radius_h_m: 0.0,
+            radius_z_m: (self.cfg.min_agl_m - 3.0).max(0.0),
+            gamma: 1.6,
+            kind: 4,
+            ..Default::default()
+        };
+
+        [ltfj_hz, hosp_hz, ltbx_hz, terrain_hz]
     }
 
     pub fn config(&self) -> ShieldConfig {
@@ -187,7 +272,21 @@ impl OffboardRtaShield {
         if !self.state.heartbeat_seen {
             return true;
         }
-        now_us.saturating_sub(self.state.last_fcu_heartbeat_us) > self.cfg.deadman_timeout_us
+        // Standard PX4/MAVLink FCU HEARTBEAT period is 1 Hz (1,000 ms), while LOCAL_POSITION_NED
+        // streams at 30-50 Hz. Keep link alive across 1 Hz heartbeats whenever high-rate FCU
+        // telemetry stays within `deadman_timeout_us` (500 ms) AND heartbeat age <= 2.5 s.
+        // Complete link dropout still trips fail-closed hover within 500 ms.
+        let hb_age = now_us.saturating_sub(self.state.last_fcu_heartbeat_us);
+        let latest_telem_us = if self.state.local_position_seen {
+            self.state
+                .last_fcu_heartbeat_us
+                .max(self.state.last_local_position_us)
+        } else {
+            self.state.last_fcu_heartbeat_us
+        };
+        let telem_age = now_us.saturating_sub(latest_telem_us);
+        let hb_max_age = (self.cfg.deadman_timeout_us.saturating_mul(5)).max(2_500_000);
+        telem_age > self.cfg.deadman_timeout_us || hb_age > hb_max_age
     }
 
     pub fn violates_istanbul_nfz(&self, pos: Vec3Ned) -> bool {
@@ -226,7 +325,13 @@ impl OffboardRtaShield {
         )
     }
 
-    fn make_command_ack(&mut self, command: u16, result: u8, target_sys: u8, target_comp: u8) -> Vec<u8> {
+    fn make_command_ack(
+        &mut self,
+        command: u16,
+        result: u8,
+        target_sys: u8,
+        target_comp: u8,
+    ) -> Vec<u8> {
         let seq = self.next_seq();
         self.stats.command_acks_emitted += 1;
         encode_message(
@@ -286,6 +391,8 @@ impl OffboardRtaShield {
                     action: ShieldAction::RejectedInvalidFrame,
                     to_fcu: Vec::new(),
                     to_offboard: Vec::new(),
+                    last_cbvf: SafetyFilterOutput::default(),
+                    cbvf_evaluated: false,
                 };
             }
         };
@@ -302,6 +409,9 @@ impl OffboardRtaShield {
             MavMessage::SysStatus(ss) => {
                 self.state.voltage_battery_mv = ss.voltage_battery;
                 self.state.battery_remaining_pct = ss.battery_remaining;
+                if (0..=100).contains(&ss.battery_remaining) {
+                    self.state.envelope.soc = f32::from(ss.battery_remaining) * 0.01;
+                }
             }
             MavMessage::LocalPositionNed(lp) => {
                 if let (Some(pos), Some(vel)) = (
@@ -321,6 +431,8 @@ impl OffboardRtaShield {
             action: ShieldAction::ForwardedNominal,
             to_fcu: Vec::new(),
             to_offboard: vec![wire[..dec.bytes_consumed].to_vec()],
+            last_cbvf: SafetyFilterOutput::default(),
+            cbvf_evaluated: false,
         }
     }
 
@@ -337,18 +449,30 @@ impl OffboardRtaShield {
                     action: ShieldAction::RejectedInvalidFrame,
                     to_fcu: Vec::new(),
                     to_offboard: Vec::new(),
+                    last_cbvf: SafetyFilterOutput::default(),
+                    cbvf_evaluated: false,
                 };
             }
         };
 
         self.stats.offboard_rx_valid += 1;
         match dec.message {
-            MavMessage::CommandLong(cmd) => self.handle_command_long(cmd, dec.sysid, dec.compid, &wire[..dec.bytes_consumed], now_us),
-            MavMessage::SetPositionTargetLocalNed(raw) => self.handle_setpoint(raw, &wire[..dec.bytes_consumed], now_us),
+            MavMessage::CommandLong(cmd) => self.handle_command_long(
+                cmd,
+                dec.sysid,
+                dec.compid,
+                &wire[..dec.bytes_consumed],
+                now_us,
+            ),
+            MavMessage::SetPositionTargetLocalNed(raw) => {
+                self.handle_setpoint(raw, &wire[..dec.bytes_consumed], now_us)
+            }
             _ => ShieldStepOutput {
                 action: ShieldAction::ForwardedNominal,
                 to_fcu: vec![wire[..dec.bytes_consumed].to_vec()],
                 to_offboard: Vec::new(),
+                last_cbvf: SafetyFilterOutput::default(),
+                cbvf_evaluated: false,
             },
         }
     }
@@ -390,6 +514,8 @@ impl OffboardRtaShield {
                 action: ShieldAction::DeniedCommand,
                 to_fcu: Vec::new(),
                 to_offboard: vec![ack, st],
+                last_cbvf: SafetyFilterOutput::default(),
+                cbvf_evaluated: false,
             };
         }
 
@@ -398,6 +524,8 @@ impl OffboardRtaShield {
             action: ShieldAction::ForwardedNominal,
             to_fcu: vec![raw_bytes.to_vec()],
             to_offboard: Vec::new(),
+            last_cbvf: SafetyFilterOutput::default(),
+            cbvf_evaluated: false,
         }
     }
 
@@ -419,6 +547,8 @@ impl OffboardRtaShield {
                 action: ShieldAction::DeadmanHoverOverride,
                 to_fcu: vec![hover],
                 to_offboard: vec![st],
+                last_cbvf: SafetyFilterOutput::default(),
+                cbvf_evaluated: false,
             };
         }
 
@@ -433,7 +563,7 @@ impl OffboardRtaShield {
             ))
         })();
 
-        let (raw_pos, raw_vel, _raw_acc, _raw_yaw, raw_yaw_rate) = match finite_payload {
+        let (raw_pos, raw_vel, raw_acc, _raw_yaw, raw_yaw_rate) = match finite_payload {
             Some(v) => v,
             None => {
                 self.stats.setpoints_clamped += 1;
@@ -447,6 +577,8 @@ impl OffboardRtaShield {
                     action: ShieldAction::ClampedSafeSetpoint,
                     to_fcu: vec![hover],
                     to_offboard: vec![st],
+                    last_cbvf: SafetyFilterOutput::default(),
+                    cbvf_evaluated: false,
                 };
             }
         };
@@ -464,6 +596,8 @@ impl OffboardRtaShield {
                 action: ShieldAction::ClampedSafeSetpoint,
                 to_fcu: vec![hover],
                 to_offboard: vec![st],
+                last_cbvf: SafetyFilterOutput::default(),
+                cbvf_evaluated: false,
             };
         }
 
@@ -480,6 +614,8 @@ impl OffboardRtaShield {
                 action: ShieldAction::ClampedSafeSetpoint,
                 to_fcu: vec![hover],
                 to_offboard: vec![st],
+                last_cbvf: SafetyFilterOutput::default(),
+                cbvf_evaluated: false,
             };
         }
 
@@ -491,7 +627,7 @@ impl OffboardRtaShield {
             == (TYPE_MASK_IGNORE_VX | TYPE_MASK_IGNORE_VY | TYPE_MASK_IGNORE_VZ);
         let use_pos = !pos_all_ignored;
         let use_vel = !vel_all_ignored;
-        let _use_acc = (raw.type_mask
+        let use_acc = (raw.type_mask
             & (TYPE_MASK_IGNORE_AFX | TYPE_MASK_IGNORE_AFY | TYPE_MASK_IGNORE_AFZ))
             != (TYPE_MASK_IGNORE_AFX | TYPE_MASK_IGNORE_AFY | TYPE_MASK_IGNORE_AFZ);
 
@@ -526,9 +662,66 @@ impl OffboardRtaShield {
             };
         }
 
+        // Derive nominal acceleration matching C++20 offboard_rta_shield.cpp
+        let mut a_nom = [
+            self.cfg.vel_kp_s * (vn - self.state.vel_ned.n.get()),
+            self.cfg.vel_kp_s * (ve - self.state.vel_ned.e.get()),
+            self.cfg.vel_kp_s * (vd - self.state.vel_ned.d.get()),
+        ];
+        if use_acc {
+            if (raw.type_mask & TYPE_MASK_IGNORE_AFX) == 0 {
+                a_nom[0] = raw_acc.n.get();
+            }
+            if (raw.type_mask & TYPE_MASK_IGNORE_AFY) == 0 {
+                a_nom[1] = raw_acc.e.get();
+            }
+            if (raw.type_mask & TYPE_MASK_IGNORE_AFZ) == 0 {
+                a_nom[2] = raw_acc.d.get();
+            }
+        } else {
+            let a_nom_xy_lim = 0.90
+                * (f64::from(self.state.envelope.a_xy_max) * 0.9238795)
+                    .min(K_GRAVITY * f64::from(self.state.envelope.tilt_max_rad).tan());
+            let a_nom_xy = a_nom[0].hypot(a_nom[1]);
+            if a_nom_xy > a_nom_xy_lim && a_nom_xy > 1e-6 {
+                let s = a_nom_xy_lim / a_nom_xy;
+                a_nom[0] *= s;
+                a_nom[1] *= s;
+            }
+            a_nom[2] = a_nom[2].clamp(-3.0, 3.0);
+        }
+
         let mut clamped = false;
+        let mut clamped_cbvf = false;
         let mut clamped_plunge_speed = false;
         let mut clamped_nfz = false;
+
+        // 4b. Run exact 5-variable pure-Rust Goldfarb-Idnani CBVF-QP Safety Filter
+        let hazards = self.build_active_hazards();
+        let yaw_rate_nom = if (raw.type_mask & TYPE_MASK_IGNORE_YAW_RATE) == 0 {
+            raw_yaw_rate.get()
+        } else {
+            0.0
+        };
+        let sf = self.cbvf_filter.step_100hz(
+            self.state.pos_ned,
+            self.state.vel_ned,
+            a_nom,
+            yaw_rate_nom,
+            &self.state.envelope,
+            &hazards,
+        );
+        let da_norm = ((sf.a_safe_ned[0] - a_nom[0]).powi(2)
+            + (sf.a_safe_ned[1] - a_nom[1]).powi(2)
+            + (sf.a_safe_ned[2] - a_nom[2]).powi(2))
+        .sqrt();
+        if sf.used_hj_fallback || da_norm > 0.35 {
+            clamped = true;
+            clamped_cbvf = true;
+            vn = self.state.vel_ned.n.get() + sf.a_safe_ned[0] * self.cfg.lookahead_dt_s;
+            ve = self.state.vel_ned.e.get() + sf.a_safe_ned[1] * self.cfg.lookahead_dt_s;
+            vd = self.state.vel_ned.d.get() + sf.a_safe_ned[2] * self.cfg.lookahead_dt_s;
+        }
 
         // 5. Speed & plunge-rate envelope clamping
         let v_xy = vn.hypot(ve);
@@ -575,7 +768,8 @@ impl OffboardRtaShield {
             }
         }
         if self.state.pos_ned.d.get() + vd * self.cfg.lookahead_dt_s > -self.cfg.min_agl_m {
-            vd = vd.min((-self.cfg.min_agl_m - self.state.pos_ned.d.get()) / self.cfg.lookahead_dt_s);
+            vd = vd
+                .min((-self.cfg.min_agl_m - self.state.pos_ned.d.get()) / self.cfg.lookahead_dt_s);
             clamped = true;
             clamped_plunge_speed = true;
         }
@@ -587,9 +781,11 @@ impl OffboardRtaShield {
             self.state.pos_ned.d.get() + vd * (2.0 * self.cfg.lookahead_dt_s),
         )
         .expect("clamped predicted pos finite");
-        let targ_pos = Vec3Ned::new(target_n, target_e, target_d).expect("clamped target pos finite");
+        let targ_pos =
+            Vec3Ned::new(target_n, target_e, target_d).expect("clamped target pos finite");
 
-        if (use_pos && self.violates_istanbul_nfz(targ_pos)) || self.violates_istanbul_nfz(pred_pos) {
+        if (use_pos && self.violates_istanbul_nfz(targ_pos)) || self.violates_istanbul_nfz(pred_pos)
+        {
             clamped = true;
             clamped_nfz = true;
 
@@ -603,9 +799,11 @@ impl OffboardRtaShield {
 
             let hosp_r = (pred_pos.n.get() - self.hospital_ned.n.get())
                 .hypot(pred_pos.e.get() - self.hospital_ned.e.get());
-            let hosp_t_r = (target_n - self.hospital_ned.n.get())
-                .hypot(target_e - self.hospital_ned.e.get());
-            if hosp_r <= self.cfg.hospital_nfz_radius_m || hosp_t_r <= self.cfg.hospital_nfz_radius_m {
+            let hosp_t_r =
+                (target_n - self.hospital_ned.n.get()).hypot(target_e - self.hospital_ned.e.get());
+            if hosp_r <= self.cfg.hospital_nfz_radius_m
+                || hosp_t_r <= self.cfg.hospital_nfz_radius_m
+            {
                 let dn0 = self.state.pos_ned.n.get() - self.hospital_ned.n.get();
                 let de0 = self.state.pos_ned.e.get() - self.hospital_ned.e.get();
                 let r0 = dn0.hypot(de0).max(1.0);
@@ -622,8 +820,8 @@ impl OffboardRtaShield {
 
             let ltbx_r = (pred_pos.n.get() - self.ltbx_arp_ned.n.get())
                 .hypot(pred_pos.e.get() - self.ltbx_arp_ned.e.get());
-            let ltbx_t_r = (target_n - self.ltbx_arp_ned.n.get())
-                .hypot(target_e - self.ltbx_arp_ned.e.get());
+            let ltbx_t_r =
+                (target_n - self.ltbx_arp_ned.n.get()).hypot(target_e - self.ltbx_arp_ned.e.get());
             if ltbx_r <= self.cfg.ltbx_ctr_radius_m || ltbx_t_r <= self.cfg.ltbx_ctr_radius_m {
                 let dn0 = self.state.pos_ned.n.get() - self.ltbx_arp_ned.n.get();
                 let de0 = self.state.pos_ned.e.get() - self.ltbx_arp_ned.e.get();
@@ -653,10 +851,15 @@ impl OffboardRtaShield {
                 action: ShieldAction::ForwardedNominal,
                 to_fcu: vec![raw_bytes.to_vec()],
                 to_offboard: Vec::new(),
+                last_cbvf: sf,
+                cbvf_evaluated: true,
             };
         }
 
         self.stats.setpoints_clamped += 1;
+        if clamped_cbvf {
+            self.stats.setpoints_clamped_cbvf += 1;
+        }
         if clamped_nfz {
             self.stats.setpoints_clamped_nfz += 1;
         }
@@ -672,11 +875,11 @@ impl OffboardRtaShield {
             vx: vn as f32,
             vy: ve as f32,
             vz: vd.clamp(-self.cfg.max_ascent_rate_mps, self.cfg.max_descent_rate_mps) as f32,
-            afx: 0.0,
-            afy: 0.0,
-            afz: 0.0,
+            afx: sf.a_safe_ned[0] as f32,
+            afy: sf.a_safe_ned[1] as f32,
+            afz: sf.a_safe_ned[2] as f32,
             yaw: 0.0,
-            yaw_rate: raw_yaw_rate.clamp_finite(-1.5, 1.5).as_f32(),
+            yaw_rate: sf.yaw_rate_safe.clamp(-1.5, 1.5) as f32,
             type_mask: TYPE_MASK_VELOCITY_ONLY,
             target_system: raw.target_system,
             target_component: raw.target_component,
@@ -691,14 +894,18 @@ impl OffboardRtaShield {
         );
         let alert = if clamped_nfz {
             "RTA CLAMP: ISTANBUL NFZ BREACH BLOCKED"
-        } else {
+        } else if clamped_plunge_speed {
             "RTA CLAMP: PLUNGE/OVERSPEED ENVELOPE LIMIT"
+        } else {
+            "RTA CLAMP: CBVF SAFETY PROJECTION APPLIED"
         };
         let st = self.make_statustext(MAV_SEVERITY_WARNING, alert);
         ShieldStepOutput {
             action: ShieldAction::ClampedSafeSetpoint,
             to_fcu: vec![pkt],
             to_offboard: vec![st],
+            last_cbvf: sf,
+            cbvf_evaluated: true,
         }
     }
 }
@@ -733,8 +940,14 @@ mod tests {
             1,
             1,
         );
-        assert_eq!(shield.process_fcu_packet(&hb, now_us).action, ShieldAction::ForwardedNominal);
-        assert_eq!(shield.process_fcu_packet(&lp, now_us).action, ShieldAction::ForwardedNominal);
+        assert_eq!(
+            shield.process_fcu_packet(&hb, now_us).action,
+            ShieldAction::ForwardedNominal
+        );
+        assert_eq!(
+            shield.process_fcu_packet(&lp, now_us).action,
+            ShieldAction::ForwardedNominal
+        );
     }
 
     #[test]
@@ -753,7 +966,10 @@ mod tests {
             255,
             190,
         );
-        assert_eq!(shield.process_offboard_packet(&disarm, t0).action, ShieldAction::DeniedCommand);
+        assert_eq!(
+            shield.process_offboard_packet(&disarm, t0).action,
+            ShieldAction::DeniedCommand
+        );
 
         prime_airborne(&mut shield, t0, 500.0, -400.0, -60.0);
 
@@ -775,7 +991,10 @@ mod tests {
             255,
             190,
         );
-        assert_eq!(shield.process_offboard_packet(&nan_arm, t0 + 25_000).action, ShieldAction::DeniedCommand);
+        assert_eq!(
+            shield.process_offboard_packet(&nan_arm, t0 + 25_000).action,
+            ShieldAction::DeniedCommand
+        );
 
         // BODY_NED frame & FORCE_SET bit fail-closed to LOCAL_NED hover
         prime_airborne(&mut shield, t0 + 30_000, 500.0, -400.0, -60.0);
@@ -802,7 +1021,28 @@ mod tests {
             _ => panic!("expected setpoint"),
         }
 
-        // Deadman > 500 ms triggers zero-velocity hover
+        // 1 Hz PX4 HEARTBEAT (800 ms old) + fresh 50 Hz LOCAL_POSITION_NED must NOT false-trip deadman
+        let fresh_lp = encode_message(
+            &MavMessage::LocalPositionNed(LocalPositionNed {
+                time_boot_ms: 1800,
+                x: 500.0,
+                y: -400.0,
+                z: -60.0,
+                vx: 4.0,
+                vy: 0.0,
+                vz: 0.0,
+            }),
+            4,
+            1,
+            1,
+        );
+        assert_eq!(
+            shield.process_fcu_packet(&fresh_lp, t0 + 800_000).action,
+            ShieldAction::ForwardedNominal
+        );
+        assert!(!shield.is_deadman_expired(t0 + 820_000));
+
+        // Complete telemetry dropout > 500 ms triggers zero-velocity hover
         let nominal = encode_message(
             &MavMessage::SetPositionTargetLocalNed(SetPositionTargetLocalNed {
                 vx: 5.0,
@@ -813,7 +1053,7 @@ mod tests {
             255,
             190,
         );
-        let dm = shield.process_offboard_packet(&nominal, t0 + 600_000);
+        let dm = shield.process_offboard_packet(&nominal, t0 + 1_400_000);
         assert_eq!(dm.action, ShieldAction::DeadmanHoverOverride);
     }
 }

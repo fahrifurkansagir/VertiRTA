@@ -3,5 +3,9 @@
 version = 4
 
 [[package]]
+name = "vertirta-forensics-verifier"
+version = "1.0.0"
+
+[[package]]
 name = "vertirta-mavlink-shield"
 version = "1.0.0"

@@ -53,10 +53,18 @@ bool OffboardRtaShield::is_deadman_expired(uint64_t now_us) const noexcept {
   if (!state_.heartbeat_seen) {
     return true;
   }
-  if (now_us < state_.last_fcu_heartbeat_us) {
-    return false;
-  }
-  return (now_us - state_.last_fcu_heartbeat_us) > cfg_.deadman_timeout_us;
+  // Standard PX4/MAVLink FCU HEARTBEAT rate is 1 Hz (1,000 ms), whereas LOCAL_POSITION_NED
+  // streams at 30-50 Hz. Treat the FCU link as alive if EITHER a fresh HEARTBEAT (<= 2.5 s)
+  // AND fast telemetry (HEARTBEAT or finite LOCAL_POSITION_NED <= deadman_timeout_us) are present.
+  // Total link loss still triggers fail-closed hover within deadman_timeout_us (500 ms).
+  const uint64_t hb_age =
+      (now_us >= state_.last_fcu_heartbeat_us) ? (now_us - state_.last_fcu_heartbeat_us) : 0u;
+  const uint64_t latest_telem_us = state_.local_position_seen
+                                       ? std::max(state_.last_fcu_heartbeat_us, state_.last_local_position_us)
+                                       : state_.last_fcu_heartbeat_us;
+  const uint64_t telem_age = (now_us >= latest_telem_us) ? (now_us - latest_telem_us) : 0u;
+  const uint64_t hb_max_age = std::max<uint64_t>(cfg_.deadman_timeout_us * 5u, 2'500'000u);
+  return (telem_age > cfg_.deadman_timeout_us) || (hb_age > hb_max_age);
 }
 
 bool OffboardRtaShield::violates_istanbul_nfz(const core::Vec3Ned& pos_ned) const noexcept {

@@ -36,6 +36,7 @@ def test_m3_workflow_locks_4_jobs_libsodium_1022_z3_sanitizers_zero_gpl_and_0cu_
         "m3_sanitizers_gpl_and_size_locks",
         "m3_python_and_dryrun_contracts",
         "m3_vertigcs_build_and_wasm_lock",
+        "m3_rust_zero_unsafe_gates",
     }.issubset(jobs.keys())
 
     assert wf["env"]["LIBSODIUM_SHA256"] == EXPECTED_LIBSODIUM_1022_SHA256

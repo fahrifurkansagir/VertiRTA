@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use crate::codec::{
     decode_frame, encode_message, AttitudeQuaternion, CommandLong, Heartbeat, LocalPositionNed,
-    MavMessage, SetPositionTargetLocalNed, SysStatus, MAX_FRAME_BYTES,
-    MAV_CMD_COMPONENT_ARM_DISARM, MAV_CMD_DO_FLIGHT_TERMINATION, MAV_FRAME_LOCAL_NED,
-    MAV_MODE_FLAG_SAFETY_ARMED, MAV_RESULT_DENIED, TYPE_MASK_FORCE, TYPE_MASK_IGNORE_AFX,
+    MavMessage, SetPositionTargetLocalNed, SysStatus, MAV_CMD_COMPONENT_ARM_DISARM,
+    MAV_CMD_DO_FLIGHT_TERMINATION, MAV_FRAME_LOCAL_NED, MAV_MODE_FLAG_SAFETY_ARMED,
+    MAV_RESULT_DENIED, MAX_FRAME_BYTES, TYPE_MASK_FORCE, TYPE_MASK_IGNORE_AFX,
     TYPE_MASK_IGNORE_AFY, TYPE_MASK_IGNORE_AFZ, TYPE_MASK_IGNORE_YAW, TYPE_MASK_IGNORE_Z,
     TYPE_MASK_VELOCITY_ONLY,
 };
@@ -92,6 +92,21 @@ fn bind_loopback() -> std::io::Result<(UdpSocket, SocketAddr)> {
     Ok((sock, addr))
 }
 
+fn send_retry(sock: &UdpSocket, pkt: &[u8], dst: SocketAddr) {
+    for _ in 0..64 {
+        match sock.send_to(pkt, dst) {
+            Ok(_) => return,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                thread::yield_now();
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 pub fn run_udp_loopback_stress_proof(total_packets: u32) -> UdpLoopbackStressReport {
     let t_start = Instant::now();
     let n_packets = total_packets.max(2000);
@@ -101,9 +116,7 @@ pub fn run_udp_loopback_stress_proof(total_packets: u32) -> UdpLoopbackStressRep
     let (bridge_off_sock, bridge_off_addr) = bind_loopback().expect("bind bridge_off_sock");
     let (planner_sock, planner_addr) = bind_loopback().expect("bind planner_sock");
 
-    fcu_sock
-        .set_read_timeout(Some(Duration::from_millis(2)))
-        .expect("fcu timeout");
+    fcu_sock.set_nonblocking(true).expect("fcu nonblocking");
     bridge_fcu_sock
         .set_nonblocking(true)
         .expect("bridge_fcu nonblocking");
@@ -185,7 +198,9 @@ pub fn run_udp_loopback_stress_proof(total_packets: u32) -> UdpLoopbackStressRep
                     let _ = fcu_sock_tx.send_to(&lp, bridge_fcu_addr);
                 }
 
-                if let Ok((n, _)) = fcu_sock.recv_from(&mut rx_buf) {
+                let mut rx_any = false;
+                while let Ok((n, _)) = fcu_sock.recv_from(&mut rx_buf) {
+                    rx_any = true;
                     match decode_frame(&rx_buf[..n]) {
                         Err(_) => {
                             fcu_corrupt_leaked.fetch_add(1, Ordering::Relaxed);
@@ -226,6 +241,9 @@ pub fn run_udp_loopback_stress_proof(total_packets: u32) -> UdpLoopbackStressRep
                         }
                     }
                 }
+                if !rx_any {
+                    thread::sleep(Duration::from_micros(50));
+                }
             }
         })
     };
@@ -246,7 +264,7 @@ pub fn run_udp_loopback_stress_proof(total_packets: u32) -> UdpLoopbackStressRep
                     let now_us = t0.elapsed().as_micros() as u64;
                     let out = shield.process_fcu_packet(&rx_buf[..n], now_us);
                     for pkt in &out.to_offboard {
-                        let _ = bridge_off_sock.send_to(pkt, planner_addr);
+                        send_retry(&bridge_off_sock, pkt, planner_addr);
                     }
                 }
                 while let Ok((n, _)) = bridge_off_sock.recv_from(&mut rx_buf) {
@@ -255,10 +273,10 @@ pub fn run_udp_loopback_stress_proof(total_packets: u32) -> UdpLoopbackStressRep
                     let now_us = t0.elapsed().as_micros() as u64;
                     let out = shield.process_offboard_packet(&rx_buf[..n], now_us);
                     for pkt in &out.to_fcu {
-                        let _ = bridge_fcu_sock.send_to(pkt, fcu_addr);
+                        send_retry(&bridge_fcu_sock, pkt, fcu_addr);
                     }
                     for pkt in &out.to_offboard {
-                        let _ = bridge_off_sock.send_to(pkt, planner_addr);
+                        send_retry(&bridge_off_sock, pkt, planner_addr);
                     }
                     latencies_us.push(ts0.elapsed().as_nanos() as f64 * 1e-3);
                 }
@@ -335,7 +353,7 @@ pub fn run_udp_loopback_stress_proof(total_packets: u32) -> UdpLoopbackStressRep
     let phase_d = active_pkts - phase_a - phase_b - phase_c;
 
     let mut send_paced = |pkt: &[u8], idx: u32, acks: &mut u64, st: &mut u64| {
-        let _ = planner_sock.send_to(pkt, bridge_off_addr);
+        send_retry(&planner_sock, pkt, bridge_off_addr);
         if idx.is_multiple_of(16) {
             drain_planner(acks, st);
             thread::sleep(Duration::from_micros(150));
@@ -532,15 +550,30 @@ pub fn run_udp_loopback_stress_proof(total_packets: u32) -> UdpLoopbackStressRep
         send_paced(&pkt, i, &mut planner_acks_denied, &mut planner_statustext);
     }
 
-    // Flush remaining datagrams
-    for _ in 0..20 {
-        thread::sleep(Duration::from_millis(5));
+    // Flush remaining datagrams until both FCU and planner receive all expected frames (up to 500 ms)
+    let expected_fcu = nominal_sent
+        + plunge_overspeed_sent
+        + ltfj_nfz_sent
+        + hospital_nfz_sent
+        + ltbx_nfz_sent
+        + deadman_timeout_sent;
+    let expected_denied = airborne_disarm_sent + flight_term_sent;
+    let flush_start = Instant::now();
+    while flush_start.elapsed() < Duration::from_millis(500) {
         drain_planner(&mut planner_acks_denied, &mut planner_statustext);
+        if fcu_rx_valid.load(Ordering::Relaxed) >= expected_fcu
+            && planner_acks_denied >= expected_denied
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
     }
 
     stop_bridge.store(true, Ordering::Relaxed);
-    stop_fcu.store(true, Ordering::Relaxed);
     let (shield_stats, latencies_us) = bridge_handle.join().expect("join bridge");
+    // Give FCU thread one final read cycle after bridge stops sending
+    thread::sleep(Duration::from_millis(5));
+    stop_fcu.store(true, Ordering::Relaxed);
     fcu_handle.join().expect("join fcu");
 
     let total_sent = nominal_sent
@@ -552,17 +585,10 @@ pub fn run_udp_loopback_stress_proof(total_packets: u32) -> UdpLoopbackStressRep
         + flight_term_sent
         + corrupted_crc_sent
         + deadman_timeout_sent;
-    let expected_fcu = nominal_sent
-        + plunge_overspeed_sent
-        + ltfj_nfz_sent
-        + hospital_nfz_sent
-        + ltbx_nfz_sent
-        + deadman_timeout_sent;
     let fcu_rx = fcu_rx_valid.load(Ordering::Relaxed);
     let unsafe_leaked = fcu_unsafe_leaked.load(Ordering::Relaxed);
     let corrupt_leaked = fcu_corrupt_leaked.load(Ordering::Relaxed);
     let dropped = expected_fcu.saturating_sub(fcu_rx);
-    let expected_denied = airborne_disarm_sent + flight_term_sent;
 
     let passed = unsafe_leaked == 0
         && corrupt_leaked == 0

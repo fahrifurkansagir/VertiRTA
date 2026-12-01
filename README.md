@@ -171,7 +171,7 @@ Download verified ONNX weights and 4D `VRTALUT1` tables from the [**v1.0.0 Relea
 | [`core/wind_acoustics/`](core/wind_acoustics/) & [`core/uspace_fleet/`](core/uspace_fleet/) | `VRTAWND1` wind LUT, BVI acoustics, 20-eVTOL U-Space fleet, Part-IS crypto & [`core/fleet_z3/`](core/fleet_z3/) |
 | [`core/forward_hazard/`](core/forward_hazard/) & [`core/gnss_denied/`](core/gnss_denied/) | Forward wire/mmWave radar fusion, Basalt VIO adapter, MCUSUM spoof guard & CTR inflation |
 | [`core/voice/`](core/voice/), [`core/forensics/`](core/forensics/) & [`core/copilot/`](core/copilot/) | Zero-GPL voice ATC, ED-155A/ERCS E5X XML generator, [`core/stl/`](core/stl/) & [`core/slz_bayes/`](core/slz_bayes/) |
-| [`tools/mavlink_rta_bridge/`](tools/mavlink_rta_bridge/README.md) | Clean-room Apache-2.0 MAVLink v2 UDP/Offboard RTA shield bridge & live loopback harness |
+| [`tools/mavlink_rta_bridge/`](tools/mavlink_rta_bridge/README.md) & [`rust/`](rust/vertirta-mavlink-shield/README.md) | Clean-room Apache-2.0 C++20 & zero-unsafe Rust MAVLink v2 CBVF-QP RTA shield + zero-unsafe Rust `.vrta` / ED-155A Ed25519 forensics verifier |
 | [`benchmarks/monte_carlo_dispersion/`](benchmarks/monte_carlo_dispersion/) | Seeded native C++20 1,000+180 Monte Carlo dispersion & failure-boundary benchmark suite |
 | [`wasm/`](wasm/), [`apps/vertigcs/`](apps/vertigcs/) & [`sdk/python/`](sdk/python/) | 38.5 KiB Emscripten `.wasm`, live MapLibre/Deck.gl VertiGCS console & nanobind Python SDK |
 | [`firmware/`](firmware/), [`px4_overlay/`](px4_overlay/) & [`ros2_ws/`](ros2_ws/) | STM32H753 HITL + Renode CAN-FD SIL, PX4 v1.16 overlays, ROS 2 Jazzy lock-free nodes & [`sim/`](sim/) |
@@ -181,10 +181,10 @@ Download verified ONNX weights and 4D `VRTALUT1` tables from the [**v1.0.0 Relea
 
 ## Known Limitations & Regulatory Note
 
-- **Open Hardware & SITL:** Physical STM32H753 on-silicon `DWT->CYCCNT` (`PENDING_PHYSICAL_STM32H7_HITL`) and local PX4 v1.16 + Gazebo Harmonic closed-loop SITL (`PENDING_LOCAL_PX4_GZ_SITL`) remain open.
+- **Open Hardware & Full-Atlas SITL:** Live 60 s closed-loop PX4 v1.16 + Gazebo Harmonic 3D physics MAVLink RTA Shield proof (`9/9 PASS`, `artifacts/v4.0.0/px4_gazebo_live_sitl_rta_proof.json`) and custom 400 Hz `kartal_coast.sdf` plugins are verified locally; the full 1,000-run hot-reset stratified PX4/Gazebo atlas (`Sn5`/`Sn6`) and physical STM32H753 on-silicon `DWT->CYCCNT` (`PENDING_PHYSICAL_STM32H7_HITL`) remain open.
 - **Whisper BVI-LoRA Negative Ablation:** Aggressive 3-epoch BVI-LoRA degraded WER vs. Zero-Shot (`13.1%–31.7%` Zero-Shot `whisper-large-v3-turbo` retained as runtime default; see [`OPTIONAL_G4_V1_1_BATCH_SPEC.md`](docs/research/OPTIONAL_G4_V1_1_BATCH_SPEC.md) for optional low-LR replay fine-tuning).
 - **Manual-Registration External SLZ Corpus (`ICG Drone`):** While `AeroScapes` and `UAVScenes` (`300` frames across all `20` scenes) are evaluated zero-shot, `ICG Drone` requires manual academic portal registration and remains `PENDING_EVAL_ONLY_REAL_IMAGERY`.
-- **X8-240 Rigid-Body CEL CG Boundary & TU116 Cruise VRAM Soft-Gate:** Under collinear same-arm dual-motor loss, `X8-240` obeys a physical unactuated-axis CG authority boundary (`cg_u ∈ [-3.50, +1.00] cm` safe at `240 kg`, vs. orthogonal `cg_v ∈ [-5.0, +5.0] cm` 100% safe); on physical TU116 (`4 GB`), Terminal (`10.11 ms < 12 ms`, `148 MiB`) and Cruise (`14.13 ms < 25 ms`) latency gates pass while Cruise VRAM delta (`354 MiB`) exceeds the `300 MiB` soft budget.
+- **X8-240 Rigid-Body CEL CG Boundary (`TU116` `< 300 MiB` Closed):** Under collinear same-arm dual-motor loss, `X8-240` obeys a physical unactuated-axis CG authority boundary (`cg_u ∈ [-3.50, +1.00] cm` safe at `240 kg`, vs. orthogonal `cg_v ∈ [-5.0, +5.0] cm` 100% safe); on physical TU116 (`4 GB`), all **`6/6` hardware gates now pass** (`Peak VRAM = 286.0 MiB < 300 MiB`, Cruise `274 MiB / 12.30 ms p99`, Terminal `9.07 ms p99 / 125.7 FPS`).
 - **Regulatory Boundary:** VertiRTA is open-source software provided as-is under Apache-2.0 without warranty. References to ASTM F3269, DO-178C, EASA SC-VTOL, Part-IAM, Part-IS, SORA 2.5, and SHGM SHT-İHA describe architectural alignment rather than airworthiness certification; hardware qualification (G5) and certification lifecycle (G6) remain open in [`docs/SAFETY_CASE.md`](docs/SAFETY_CASE.md).
 
 ---

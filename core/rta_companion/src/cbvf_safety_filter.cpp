@@ -301,7 +301,18 @@ SafetyFilterOutput CbvfSafetyFilter::step_100hz(
     }
 
     CbvfQueryResult q{};
-    if (z_eff < -5.0) {
+    if (h.kind == 4u) {
+      // Infinite horizontal terrain floor directly beneath ownship: horizontal escape is non-viable;
+      // enforce pure vertical braking CBVF so low-AGL takeoff/plunge pushes strictly UP (never sideways).
+      const double a_z_eff = std::max(0.5, a_up_max - d_az);
+      const double horizon = (cbvf_lut_ != nullptr && cbvf_lut_->is_loaded()) ? cbvf_lut_->horizon_s() : 6.0;
+      const double eps = (cbvf_lut_ != nullptr && cbvf_lut_->is_loaded()) ? cbvf_lut_->eps_grid(regime_idx) : 0.15;
+      const double v_close_z = std::max(0.0, kDvzMax - vz_rel);
+      const double t_bz = std::min(horizon, v_close_z / a_z_eff);
+      q.value_m = (z_eff - 3.0) - (v_close_z * t_bz - 0.5 * a_z_eff * t_bz * t_bz) - eps;
+      q.grad = {0.0, 0.0, 1.0, (v_close_z > 0.0) ? t_bz : 0.0};
+      q.valid = true;
+    } else if (z_eff < -5.0) {
       // Tall vertical barrier / CTR wall (e.g., LTFJ 762 m ceiling): vertical climb-over is non-viable;
       // enforce exact horizontal radial braking CBVF so LUT z-clamping at -5 m never hallucinates climb escape.
       const double a_r_eff = std::max(0.5, a_xy_max - d_ar);

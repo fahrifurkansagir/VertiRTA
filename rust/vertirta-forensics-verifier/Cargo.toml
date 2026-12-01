@@ -1,0 +1,9 @@
+[package]
+name = "vertirta-forensics-verifier"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Zero-GPL, zero-unsafe, zero-dependency Rust verifier for VertiRTA .vrta binary recorders, ED-155A Ed25519/SHA-256 sidecars, CDR 2020/2034 ERCS, and zero-digit narrative grounding"
+publish = false
+
+[dependencies]
